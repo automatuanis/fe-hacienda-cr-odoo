@@ -124,8 +124,9 @@ class AccountInvoiceElectronic(models.Model):
             ],
             limit=1,
         )
-        comprobante.name = self.fname_xml_comprobante
-        comprobante.datas_fname = self.fname_xml_comprobante
+        if comprobante:  # todavía no hay XML si espera la firma
+            comprobante.name = self.fname_xml_comprobante
+            comprobante.datas_fname = self.fname_xml_comprobante
 
         attachments = comprobante
 
@@ -282,20 +283,10 @@ class AccountInvoiceElectronic(models.Model):
             raise UserError("Error con la clave de la factura %s" % clave)
         invoice.number_electronic = clave
 
-        comprobante = self.env["eicr.tools"].get_xml(invoice)
-
-        if comprobante:
-            invoice.xml_comprobante = comprobante
-
-            documento = "TiqueteElectronico"
-            if self.env["eicr.tools"]._validar_receptor(invoice.partner_id):
-                documento = "FacturaElectronica"
-            elif invoice.type == "out_refund":
-                documento = "NotaCreditoElectronica"
-
-        invoice.fname_xml_comprobante = documento + "_" + invoice.number_electronic + ".xml"
-
-        invoice.state_tributacion = "pendiente"
+        firmada = self.env["eicr.tools"]._firmar_documento(invoice)
+        # pos_picking_id: la pide la caja, con la venta ya cobrada. Se guarda igual y el cron la firma cuando se pueda
+        if not firmada and "pos_picking_id" not in self.env.context:
+            raise UserError(invoice.respuesta_tributacion)
 
         return invoice
 

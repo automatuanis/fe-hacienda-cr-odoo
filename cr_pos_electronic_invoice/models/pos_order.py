@@ -78,19 +78,12 @@ class PosOrder(models.Model):
         pos_order.fecha = now_cr.strftime('%Y-%m-%d %H:%M:%S')
         pos_order.date_issuance = now_cr.strftime("%Y-%m-%dT%H:%M:%S-06:00")
 
-        # eicr can be disabled in the journal's sequence
-        if pos_order.config_id.sequence_id.eicr_no: 
+        # eicr can be disabled in the journal's sequence, or for the whole company
+        if pos_order.config_id.sequence_id.eicr_no or not self.env['eicr.tools'].eicr_habilitado(pos_order.company_id):
             pos_order.state_tributacion = 'na'
             return pos_order
 
-        xml_firmado = self.env['eicr.tools'].get_xml(pos_order)
-
-        if xml_firmado:
-            pos_order.xml_comprobante = xml_firmado
-
-            documento = 'FacturaElectronica' if self.env['eicr.tools']._validar_receptor(pos_order.partner_id) else 'TiqueteElectronico'
-            pos_order.fname_xml_comprobante = documento + '_' + pos_order.number_electronic + '.xml'
-            pos_order.state_tributacion = 'pendiente'
+        self.env['eicr.tools']._firmar_documento(pos_order)
 
         return pos_order
 
