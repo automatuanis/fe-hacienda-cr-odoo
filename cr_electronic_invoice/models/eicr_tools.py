@@ -109,7 +109,12 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
             )
             if len(diario) > 1:
                 diario = diario.sorted(key=lambda i: i.id)[0]
-            numeracion = object.number or diario.sequence_id.next_by_id()
+            numeracion = object.number
+            if not numeracion:
+                # se revisa antes de pedirlo: el cron lo intenta muchas veces, y un número pedido ya no vuelve
+                if len(re.sub("[^0-9]", "", diario.sequence_id.get_next_char(0))) != 10:
+                    return False
+                numeracion = diario.sequence_id.next_by_id()
             if object.state_invoice_partner == "2":
                 tipo = "06"  # Aceptado Parcialmente
             elif object.state_invoice_partner == "3":
@@ -587,10 +592,9 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
         return self._get_xml_MR(invoice, invoice.number)
 
     def _get_xml_MR_hr_expense(self, expense):
-        with self.env.cr.savepoint():  # el número que no sirve se devuelve a la secuencia
-            consecutivo = self._get_consecutivo(expense)
-            if not consecutivo:
-                raise UserError("La numeración del diario de compras debe tener 10 dígitos.")
+        consecutivo = self._get_consecutivo(expense)
+        if not consecutivo:
+            raise UserError("La numeración del diario de compras debe tener 10 dígitos.")
         expense.number = consecutivo
         return self._get_xml_MR(expense, expense.number)
 
@@ -4139,6 +4143,9 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
             self._firmar_xml(base64.b64encode(b"<Prueba/>"), company_id)
         except UserError as e:
             return e.name
+        except Exception as e:  # el disco lleno, por ejemplo: lo que ya tiene la firma se envía igual
+            _logger.exception("No se pudo probar la llave de %s", company_id.name)
+            return "No se pudo probar la llave criptográfica: %s" % e
         return False
 
     def _detenidos_por_llave(self, documentos):
@@ -4162,9 +4169,11 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
 
         Si no, el documento queda pendiente con la causa a la vista, y el cron lo intenta de nuevo. Así una venta ya
         hecha no se pierde ni detiene la caja porque hoy la llave no sirva."""
-        # se firme cuando se firme, la tasa de cambio es la del día de la emisión. El cron no tiene idioma: usa el de la compañía
+        # se firme cuando se firme, la tasa de cambio es la del día de la emisión y la de su compañía: el usuario del cron puede ser de otra.
+        # El cron tampoco tiene idioma: usa el de la compañía
         contexto = {
             "date": "fecha" in documento._fields and documento.fecha,
+            "company_id": documento.company_id.id,
             "lang": self.env.context.get("lang") or documento.company_id.partner_id.lang,
         }
         estado, xml = "pendiente", False
@@ -4198,21 +4207,19 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
 
         Al que vuelve a fallar se le guarda la causa y pasa al final de la fila: unos pocos con datos malos no detienen
         a los demás."""
-        esperan = modelo.search(
-            dominio
-            + [
-                ("state_tributacion", "=", "pendiente"),
-                ("xml_comprobante", "=", False),
-                ("company_id.eicr_environment", "!=", "disabled"),
-            ],
-            order="write_date, id",
-        )
+        dominio = dominio + [
+            ("state_tributacion", "=", "pendiente"),
+            ("xml_comprobante", "=", False),
+            ("company_id.eicr_environment", "!=", "disabled"),
+        ]
+        esperan = modelo.search(dominio, order="write_date, id")
         esperan -= self._detenidos_por_llave(esperan)
         self.env.cr.commit()
         for documento in esperan[:max_documentos]:
-            self.env.clear()  # otro usuario pudo cambiarlo mientras se firmaba el anterior
+            self.env.clear()  # otro usuario pudo cambiarlo, firmarlo o cancelarlo mientras se firmaba el anterior
             try:
-                self._firmar_documento(documento)
+                if modelo.search_count(dominio + [("id", "=", documento.id)]):
+                    self._firmar_documento(documento)
                 self.env.cr.commit()
             except Exception:  # por ejemplo, alguien guardó o borró el mismo documento a la vez
                 self.env.cr.rollback()

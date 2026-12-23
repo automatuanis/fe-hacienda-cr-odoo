@@ -148,6 +148,8 @@ class EICRRemakeXMLWizard(models.TransientModel):
             invoice._action_out_invoice_open(invoice)
         elif invoice.type in ("in_invoice", "in_refund"):
             invoice._action_in_invoice_open(invoice)
+            if invoice.xml_supplier_approval and not invoice.xml_comprobante:
+                raise UserError("El XML del proveedor no trae los datos para aceptarlo.")
 
         new_consecutivo = invoice.number
         new_clave = invoice.number_electronic

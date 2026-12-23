@@ -5,7 +5,7 @@ from odoo.exceptions import UserError
 from odoo.tests.common import TransactionCase, at_install, post_install
 
 from .comun import (
-    aislar, crear_cuenta, crear_diario, crear_impuesto_de_servicio, identificacion, preparar_emisor, raiz, sin_firma, xml_de_proveedor)
+    aislar, crear_cuenta, crear_diario, crear_impuesto_de_servicio, identificacion, parchar, preparar_emisor, raiz, sin_firma, xml_de_proveedor)
 from .llaves import crear_llave, firma_valida
 
 
@@ -124,6 +124,49 @@ class TestFirmaFactura(TransactionCase):
         self.cron()
         self.assertIn(b"<TipoCambio>500.0</TipoCambio>", base64.b64decode(factura.xml_comprobante))
 
+    def test_firmada_por_el_cron_lleva_la_tasa_de_cambio_de_su_compania(self):
+        """El usuario del cron es de una sola compañía."""
+        moneda, otra = self.env["res.currency"].create({"name": "PRB", "symbol": "P"}), self.env["res.company"].create({"name": "Otra S.A."})
+        for company, colones in ((self.company, 500.0), (otra, 520.0)):
+            self.env["res.currency.rate"].create({"currency_id": moneda.id, "name": "2026-01-01", "rate": 1 / colones, "company_id": company.id})
+        factura = self.pedida_en_caja(currency_id=moneda.id)
+        self.company.eicr_signature = self.nueva
+        self.env.user.write({"company_ids": [(4, otra.id)], "company_id": otra.id})
+        self.cron()
+        self.assertIn(b"<TipoCambio>500.0</TipoCambio>", base64.b64decode(factura.xml_comprobante))
+
+    def test_una_que_ya_no_espera_la_firma_no_se_firma(self):
+        """Mientras el cron firma una, otro usuario puede cancelar la siguiente."""
+        primera, segunda = self.pedida_en_caja(), self.pedida_en_caja()
+        for minuto, factura in enumerate((primera, segunda)):
+            self.env.cr.execute("UPDATE account_invoice SET write_date = now() - interval '1 day' + %s * interval '1 minute' WHERE id = %s", [minuto, factura.id])
+        self.company.eicr_signature = self.nueva
+        tools = type(self.env["eicr.tools"])
+        original = tools._firmar_documento
+
+        def firmar(modelo, documento):
+            if documento == primera:
+                modelo.env.cr.execute("UPDATE account_invoice SET state = 'cancel' WHERE id = %s", [segunda.id])
+            return original(modelo, documento)
+
+        parchar(self, tools, "_firmar_documento", firmar)
+        self.cron()
+        self.assertEqual((self.hacienda.claves, segunda.xml_comprobante), ([primera.number_electronic], False))
+
+    def test_si_no_se_puede_probar_la_llave_sale_lo_que_ya_tiene_firma(self):
+        lista = self.factura()
+        lista.action_invoice_open()
+        espera = self.pedida_en_caja()
+
+        def disco_lleno(modelo, xml, company):
+            raise OSError("No space left on device")
+
+        parchar(self, type(self.env["eicr.tools"]), "_firmar_xml", disco_lleno)
+        self.cron()
+        self.assertEqual(self.hacienda.claves, [lista.number_electronic])
+        self.assertEqual(espera.state_tributacion, "pendiente")
+        self.assertIn("No space left on device", espera.respuesta_tributacion)
+
     def test_el_cargo_de_servicio_cuando_hay_varios_impuestos_de_servicio(self):
         """El cron ve los de todas las compañías, y una puede tener el de ventas y el de compras."""
         servicio = crear_impuesto_de_servicio(self.company)
@@ -170,6 +213,19 @@ class TestFirmaFactura(TransactionCase):
         self.assertFalse(factura.respuesta_tributacion)
         self.cron()
         self.assertEqual((factura.state_tributacion, self.hacienda.todo_firmado), ("recibido", True))
+
+    def test_regenerar_una_de_proveedor_que_no_se_puede_aceptar_la_deja_como_estaba(self):
+        por_pagar = crear_cuenta(self.env, "PRUEBA3", "payable", reconcile=True)
+        factura = self.factura(
+            type="in_invoice", account_id=por_pagar.id, journal_id=crear_diario(self.env, "PRV", "purchase").id, xml_supplier_approval=xml_de_proveedor(1))
+        factura.action_invoice_open()
+        factura.write({"state_tributacion": "rechazado", "xml_supplier_approval": xml_de_proveedor(1, con_receptor=False)})
+        factura.invalidate_cache()      # leído de la base, como lo ve el usuario
+        antes = (factura.number, factura.number_electronic, factura.xml_comprobante, factura.state_tributacion)
+        self.assertTrue(factura.xml_comprobante)
+        self.env["eicr.remake_xml"].create({"invoice_id": factura.id}).action_remake_xml_confirm()
+        self.assertEqual((factura.number, factura.number_electronic, factura.xml_comprobante, factura.state_tributacion), antes)
+        self.assertIn("no trae los datos para aceptarlo", factura.message_ids[0].body)
 
     def test_el_tipo_de_documento_lo_decide_el_numero(self):
         for version in ("v4.3", "v4.4"):

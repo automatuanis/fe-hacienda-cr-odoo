@@ -62,18 +62,19 @@ class TestFirmaGastos(TransactionCase):
         self.assertEqual(self.hacienda.claves, [bueno.number_electronic])
 
     def test_una_numeracion_que_no_sirve_no_gasta_numeros(self):
-        company = self.compania('Al día S.A.', self.nueva)
-        secuencia = self.env['account.journal'].search([('company_id', '=', company.id), ('type', '=', 'purchase')]).sequence_id
-        secuencia.padding = 4       # la que trae Odoo
-        gasto, siguiente = self.gasto(company), secuencia.number_next
-        self.cron()
-        self.cron()
-        self.assertEqual(secuencia.number_next, siguiente)
-        self.assertEqual(gasto.state_tributacion, 'pendiente')
-        self.assertIn('10 dígitos', gasto.respuesta_tributacion)
-        secuencia.padding = 10
-        self.cron()
-        self.assertEqual(self.hacienda.claves, [gasto.number_electronic])
+        for cedula, implementacion in (('3-101-777777', 'no_gap'), ('3-101-999999', 'standard')):      # la standard no devuelve los números
+            company = self.compania('Al día S.A. ' + implementacion, self.nueva, cedula)
+            secuencia = self.env['account.journal'].search([('company_id', '=', company.id), ('type', '=', 'purchase')]).sequence_id
+            secuencia.write({'implementation': implementacion, 'padding': 4})       # los dígitos que trae Odoo
+            gasto, siguiente = self.gasto(company), secuencia.number_next_actual
+            self.cron()
+            self.cron()
+            self.assertEqual(secuencia.number_next_actual, siguiente)
+            self.assertEqual(gasto.state_tributacion, 'pendiente')
+            self.assertIn('10 dígitos', gasto.respuesta_tributacion)
+            secuencia.padding = 10
+            self.cron()
+            self.assertEqual(self.hacienda.claves[-1], gasto.number_electronic)
 
     def test_un_gasto_con_datos_malos_no_detiene_a_los_demas(self):
         company = self.compania('Al día S.A.', self.nueva)
