@@ -4,7 +4,7 @@ from odoo.tools import (
     DEFAULT_SERVER_DATE_FORMAT as DATE_FORMAT,
     DEFAULT_SERVER_DATETIME_FORMAT as DATETIME_FORMAT,
 )
-from odoo.exceptions import UserError
+from odoo.exceptions import UserError, except_orm
 import requests
 import json
 from datetime import datetime, timedelta
@@ -14,7 +14,10 @@ import re
 import random
 import os
 import subprocess
+import tempfile
+import uuid
 import base64
+import psycopg2
 import pytz, ast
 import sys
 
@@ -106,7 +109,12 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
             )
             if len(diario) > 1:
                 diario = diario.sorted(key=lambda i: i.id)[0]
-            numeracion = object.number or diario.sequence_id.next_by_id()
+            numeracion = object.number
+            if not numeracion:
+                # se revisa antes de pedirlo: el cron lo intenta muchas veces, y un número pedido ya no vuelve
+                if len(re.sub("[^0-9]", "", diario.sequence_id.get_next_char(0))) != 10:
+                    return False
+                numeracion = diario.sequence_id.next_by_id()
             if object.state_invoice_partner == "2":
                 tipo = "06"  # Aceptado Parcialmente
             elif object.state_invoice_partner == "3":
@@ -246,6 +254,21 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
 
         return True
 
+    def _receptor_segun_numero(self, partner_id, numero):
+        """¿Lleva receptor el documento? Lo decide su número: 01 es factura y 04 es tiquete.
+
+        Si se firma después de la venta, o se regenera el XML, los datos del cliente pueden haber cambiado. Cuando el
+        XML no es del tipo que dice el número, Hacienda lo rechaza (código -78)."""
+        valido = self._validar_receptor(partner_id)
+        if numero[8:10] == "04":
+            return False
+        if numero[8:10] == "01" and not valido:
+            raise UserError(
+                "El número es de factura electrónica y el cliente %s no tiene una identificación válida. "
+                "Corríjala en el contacto." % (partner_id.name or "")
+            )
+        return valido
+
     @api.model
     def validar_xml_proveedor(self, xml):
         _logger.info("validando xml de proveedor")
@@ -379,6 +402,7 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
                     "MensajeReceptor_" + object.number_electronic + ".xml"
                 )
                 object.state_tributacion = "pendiente"
+                object.respuesta_tributacion = False
             else:
                 object.state_tributacion = "na"
 
@@ -568,7 +592,10 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
         return self._get_xml_MR(invoice, invoice.number)
 
     def _get_xml_MR_hr_expense(self, expense):
-        expense.number = self._get_consecutivo(expense)
+        consecutivo = self._get_consecutivo(expense)
+        if not consecutivo:
+            raise UserError("La numeración del diario de compras debe tener 10 dígitos.")
+        expense.number = consecutivo
         return self._get_xml_MR(expense, expense.number)
 
     @api.model
@@ -600,7 +627,7 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
         emisor = order.company_id
         receptor = order.partner_id
 
-        receptor_valido = self._validar_receptor(receptor)
+        receptor_valido = self._receptor_segun_numero(receptor, order.name)
 
         # FacturacionElectronica 4.3
         decimales = 2
@@ -1181,7 +1208,7 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
         emisor = order.company_id
         receptor = order.partner_id
 
-        receptor_valido = self._validar_receptor(receptor)
+        receptor_valido = self._receptor_segun_numero(receptor, order.name)
 
         # FacturacionElectronica 4.4
         decimales = 2
@@ -1473,7 +1500,7 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
         # Check if any line has the table service tax
         es_servicio_de_mesa = False
         for linea in order.lines:
-            if servicio_de_mesa_tax in linea.tax_ids_after_fiscal_position:
+            if servicio_de_mesa_tax & linea.tax_ids_after_fiscal_position:
                 es_servicio_de_mesa = True
                 break
         totalImpuestoServicio = 0.0
@@ -1833,7 +1860,7 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
 
             # Calculate table service for this line (to be reported in OtrosCargos)
             # Table service is 10% of the subtotal (base amount before taxes)
-            if servicio_de_mesa_tax in linea.tax_ids_after_fiscal_position:
+            if servicio_de_mesa_tax & linea.tax_ids_after_fiscal_position:
                 table_service_linea = round(linea.price_subtotal * 0.10, decimales)
                 totalImpuestoServicio += table_service_linea
 
@@ -2129,7 +2156,7 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
         emisor = invoice.company_id
         receptor = invoice.partner_id
 
-        receptor_valido = self._validar_receptor(receptor)
+        receptor_valido = self._receptor_segun_numero(receptor, invoice.number)
 
         # FacturaElectronica 4.3 y Nota de Crédito 4.3
         decimales = 2
@@ -2913,7 +2940,7 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
         emisor = invoice.company_id
         receptor = invoice.partner_id
 
-        receptor_valido = self._validar_receptor(receptor)
+        receptor_valido = self._receptor_segun_numero(receptor, invoice.number)
 
         # FacturaElectronica 4.4 y Nota de Crédito 4.4
         decimales = 2
@@ -3248,10 +3275,11 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
         totalIVADevuelto = 0.0
 
         # El cargo de servicio de mesa se aplica al total de la factura
+        # pueden ser varios: uno de ventas y otro de compras, y el cron ve los de todas las compañías
         servicio_de_mesa_tax = self.env["account.tax"].search([("tax_code", "=", "service")])
         es_servicio_de_mesa = (
             True
-            if servicio_de_mesa_tax in invoice.invoice_line_ids.mapped("invoice_line_tax_ids")
+            if servicio_de_mesa_tax & invoice.invoice_line_ids.mapped("invoice_line_tax_ids")
             else False
         )
         totalImpuestoServicio = 0.0
@@ -3613,7 +3641,7 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
             MontoTotalLinea = etree.Element("MontoTotalLinea")
             montoTotalLinea = linea.price_total + ivaDevuelto
             totalIVADevuelto += ivaDevuelto
-            if servicio_de_mesa_tax in linea.invoice_line_tax_ids:
+            if servicio_de_mesa_tax & linea.invoice_line_tax_ids:
                 _logger.info("mndl %s" % montoTotalLinea)
                 deduccion = (
                     montoTotalLinea
@@ -3995,45 +4023,204 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
 
         return Documento
 
-    def _firmar_xml(self, xml, company_id):
-        xml = base64.b64decode(xml).decode("utf-8")
-        _logger.info("xml decoded %s" % xml)
+    def _llave_para_firmar(self, llave, pin, directorio):
+        """Deja la llave criptográfica en un PKCS#12 que el firmador puede abrir. Devuelve (archivo, contraseña).
 
-        # directorio donde se encuentra el firmador de johann04 https://github.com/johann04/xades-signer-cr
-        path = os.path.dirname(os.path.realpath(__file__))[:-6] + "bin/"
-        # nombres de archivos
-        signer_filename = "xadessignercr.jar"
-        firma_filename = "firma_%s.p12" % company_id.vat
-        factura_filename = "factura_%s.xml" % company_id.vat
-        # El firmador es un ejecutable de java que necesita la firma y la factura en un archivo
-        # 1) escribimos el xml de la factura en un archivo
-        with open(path + factura_filename, "w+") as file:
-            file.write(xml)
-        # 2) escribimos la firma en un archivo
+        Hacienda entrega ahora las llaves cifradas con AES-256. El Java 8 de la imagen de Odoo 11 solo abre las
+        anteriores (RC2/3DES). openssl abre las dos, así que se pasa siempre al formato anterior, con una contraseña de
+        un solo uso: el PIN no llega a la lista de procesos y la llave nunca queda sin cifrar en el disco."""
+        original, abierta, convertida = [
+            os.path.join(directorio, nombre) for nombre in ("llave.p12", "llave.pem", "llave_java.p12")
+        ]
+        with open(original, "wb") as archivo:
+            archivo.write(llave)
+        clave = uuid.uuid4().hex
+
+        def openssl(*argumentos):
+            return subprocess.run(
+                ("openssl", "pkcs12", "-passout", "env:EICR_CLAVE") + argumentos,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=dict(os.environ, EICR_PIN=pin, EICR_CLAVE=clave),
+                timeout=60,
+            )
+
+        try:
+            # OpenSSL 3 solo abre las llaves RC2 con -legacy; OpenSSL 1.1 no conoce esa opción
+            for extra in ((), ("-legacy",)):
+                proceso = openssl("-in", original, "-passin", "env:EICR_PIN", "-out", abierta, *extra)
+                if proceso.returncode == 0:
+                    break
+                if b"invalid password" in proceso.stderr:
+                    raise UserError("El PIN no abre la llave criptográfica.")
+            else:
+                raise UserError("La llave criptográfica no es un archivo .p12 válido.")
+            openssl("-export", "-in", abierta, "-passin", "env:EICR_CLAVE", "-out", convertida,
+                    "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1").check_returncode()
+        except (OSError, subprocess.SubprocessError) as e:
+            _logger.error("openssl no pudo preparar la llave: %s %s", e, getattr(e, "stderr", ""))
+            raise UserError("No se pudo preparar la llave criptográfica con openssl. Avise a quien administra el servidor.")
+        return convertida, clave
+
+    def _tiene_firma(self, xml):
+        try:
+            firma = etree.fromstring(xml).find(".//{http://www.w3.org/2000/09/xmldsig#}SignatureValue")
+        except etree.XMLSyntaxError:
+            return False
+        return firma is not None and bool((firma.text or "").strip())
+
+    def _causa_sin_firma(self, salida):
+        """La salida del firmador, en palabras que el usuario puede usar."""
+
+        def fecha(texto):  # TUE OCT 13 20:58:25 UTC 2026
+            partes = texto.split()
+            meses = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
+            if len(partes) == 6 and partes[1] in meses:
+                return "%s/%02d/%s" % (partes[2], meses.index(partes[1]) + 1, partes[5])
+            return texto.strip()
+
+        vigencia = re.search(r"only valid between (.+) and (.+)", salida)
+        if vigencia:
+            desde, hasta = fecha(vigencia.group(1)), fecha(vigencia.group(2))
+            return "La llave criptográfica no está vigente: vale del %s al %s." % (desde, hasta)
+        errores = re.findall(r"^(?:Caused by: )?([\w.]+(?:Exception|Error)\b.*)$", salida, re.MULTILINE)
+        return "El firmador respondió: %s" % (errores[-1].strip() if errores else "nada")
+
+    def _firmar_xml(self, xml, company_id):
+        """Firma el comprobante (base64) y lo devuelve firmado (base64).
+
+        Si no se puede firmar lanza UserError con la causa. Un comprobante sin firma nunca sale de aquí: Hacienda lo
+        rechaza con "La cantidad de firmas en el documento debe ser [1] y se recibieron [0]"."""
         if not company_id.eicr_signature:
             raise UserError("Agregue la firma digital en el perfil de la compañía.")
 
-        with open(path + firma_filename, "w+b") as file:
-            file.write(base64.b64decode(company_id.eicr_signature))
-        # 3) firmamos el archivo con el signer
-        subprocess.check_output(
-            [
-                "java",
-                "-jar",
-                path + signer_filename,
-                "sign",
-                path + firma_filename,
-                company_id.eicr_pin,
-                path + factura_filename,
-                path + factura_filename,
-            ]
-        )
-        # 4) leemos el archivo firmado
-        with open(path + factura_filename, "rb") as file:
-            xml = file.read()
+        # firmador de johann04 https://github.com/johann04/xades-signer-cr
+        modulo = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        firmador = os.path.join(modulo, "bin", "xadessignercr.jar")
 
-        xml_encoded = base64.b64encode(xml).decode("utf-8")
-        return xml_encoded
+        try:
+            # una carpeta privada por firma: la llave no queda en el módulo y dos firmas a la vez no se mezclan
+            with tempfile.TemporaryDirectory(prefix="eicr_") as directorio:
+                llave, clave = self._llave_para_firmar(
+                    base64.b64decode(company_id.eicr_signature), company_id.eicr_pin or "", directorio
+                )
+                entrada = os.path.join(directorio, "comprobante.xml")
+                salida = os.path.join(directorio, "firmado.xml")
+                with open(entrada, "wb") as archivo:
+                    archivo.write(base64.b64decode(xml))
+                try:
+                    proceso = subprocess.run(
+                        ["java", "-jar", firmador, "sign", llave, clave, entrada, salida],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        timeout=120,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    _logger.exception("No se pudo ejecutar el firmador")
+                    raise UserError("No se pudo ejecutar el firmador.")
+                firmado = b""
+                if os.path.exists(salida):
+                    with open(salida, "rb") as archivo:
+                        firmado = archivo.read()
+            # el firmador termina con código 0 aunque no firme: lo que cuenta es la firma
+            if not self._tiene_firma(firmado):
+                detalle = proceso.stdout.decode("utf-8", "replace")
+                _logger.error("El firmador no firmó con la llave de %s: %s", company_id.name, detalle)
+                raise UserError(self._causa_sin_firma(detalle))
+        except UserError as e:
+            raise UserError("No se pudo firmar el comprobante de %s, no se envía. %s" % (company_id.name, e.name))
+
+        return base64.b64encode(firmado).decode("utf-8")
+
+    def _llave_no_firma(self, company_id):
+        """Prueba la llave de la compañía. Devuelve la causa si no firma, o False si firma."""
+        try:
+            self._firmar_xml(base64.b64encode(b"<Prueba/>"), company_id)
+        except UserError as e:
+            return e.name
+        except Exception as e:  # el disco lleno, por ejemplo: lo que ya tiene la firma se envía igual
+            _logger.exception("No se pudo probar la llave de %s", company_id.name)
+            return "No se pudo probar la llave criptográfica: %s" % e
+        return False
+
+    def _detenidos_por_llave(self, documentos):
+        """De los documentos que esperan la firma, los de compañías cuya llave no firma. Les deja la causa a la vista.
+
+        La llave se prueba una vez por compañía: así no se repite el mismo error con cada documento, y la llave de una
+        compañía no detiene los documentos de las otras."""
+        detenidos = documentos.browse()
+        for company in documentos.mapped("company_id"):
+            causa = self._llave_no_firma(company)
+            if causa:
+                esperan = documentos.filtered(lambda d: d.company_id == company)
+                _logger.error("%s: %s documentos esperan la firma. %s", documentos._name, len(esperan), causa)
+                esperan.filtered(lambda d: d.respuesta_tributacion != causa).write({"respuesta_tributacion": causa})
+                detenidos |= esperan
+        return detenidos
+
+    @api.model
+    def _firmar_documento(self, documento):
+        """Genera y firma el XML del documento y lo deja listo para enviar. Devuelve True si lo logró.
+
+        Si no, el documento queda pendiente con la causa a la vista, y el cron lo intenta de nuevo. Así una venta ya
+        hecha no se pierde ni detiene la caja porque hoy la llave no sirva."""
+        # se firme cuando se firme, la tasa de cambio es la del día de la emisión y la de su compañía: el usuario del cron puede ser de otra.
+        # El cron tampoco tiene idioma: usa el de la compañía
+        contexto = {
+            "date": "fecha" in documento._fields and documento.fecha,
+            "company_id": documento.company_id.id,
+            "lang": self.env.context.get("lang") or documento.company_id.partner_id.lang,
+        }
+        estado, xml = "pendiente", False
+        try:
+            xml = self.get_xml(documento.with_context(**contexto))
+            if xml:
+                causa = False
+            elif self._es_mensaje_aceptacion(documento):
+                estado, causa = "na", "El XML del proveedor no trae los datos para aceptarlo."
+            else:
+                causa = "No se pudo generar el XML, revise la numeración."
+        except psycopg2.Error:
+            raise  # la transacción ya no sirve: no se puede guardar ni la causa
+        except except_orm as e:
+            causa = e.name
+            _logger.error("%s sin firmar: %s", documento, causa)
+        except Exception as e:
+            causa = "No se pudo generar el XML: %s" % e
+            _logger.exception("%s sin firmar", documento)
+
+        valores = {"state_tributacion": estado, "respuesta_tributacion": causa}
+        if xml:
+            tipo = etree.QName(etree.fromstring(base64.b64decode(xml))).localname
+            valores.update(xml_comprobante=xml, fname_xml_comprobante="%s_%s.xml" % (tipo, documento.number_electronic))
+        documento.write(valores)
+        return bool(xml)
+
+    @api.model
+    def _firmar_pendientes(self, modelo, dominio, max_documentos):
+        """El cron firma los documentos que quedaron pendientes sin XML, empezando por los que llevan más tiempo esperando.
+
+        Al que vuelve a fallar se le guarda la causa y pasa al final de la fila: unos pocos con datos malos no detienen
+        a los demás."""
+        dominio = dominio + [
+            ("state_tributacion", "=", "pendiente"),
+            ("xml_comprobante", "=", False),
+            ("company_id.eicr_environment", "!=", "disabled"),
+        ]
+        esperan = modelo.search(dominio, order="write_date, id")
+        esperan -= self._detenidos_por_llave(esperan)
+        self.env.cr.commit()
+        for documento in esperan[:max_documentos]:
+            self.env.clear()  # otro usuario pudo cambiarlo, firmarlo o cancelarlo mientras se firmaba el anterior
+            try:
+                if modelo.search_count(dominio + [("id", "=", documento.id)]):
+                    self._firmar_documento(documento)
+                self.env.cr.commit()
+            except Exception:  # por ejemplo, alguien guardó o borró el mismo documento a la vez
+                self.env.cr.rollback()
+                self.env.clear()
+                _logger.exception("%s sin firmar", documento)
 
     def _process_supplier_invoice(self, invoice):
         _logger.info("_process_supplier_invoice %s" % invoice)

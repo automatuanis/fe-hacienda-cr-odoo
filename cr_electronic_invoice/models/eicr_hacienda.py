@@ -136,6 +136,15 @@ class ElectronicInvoiceCostaRicaHacienda(models.AbstractModel):
 
         xml = base64.b64decode(object.xml_comprobante)
 
+        if not self.env['eicr.tools']._tiene_firma(xml):
+            # Hacienda lo rechazaría. Sin XML vuelve a esperar la firma
+            _logger.error('%s no tiene firma, no se envía' % object)
+            causa = 'El XML no tenía firma y no se envió.'
+            if object._name == 'account.invoice' and object.type in ('in_invoice', 'in_refund'):
+                causa += ' Presione "Enviar Mensaje Receptor" para firmarlo.'   # el cron no lo pide por su cuenta
+            object.write({'xml_comprobante': False, 'respuesta_tributacion': causa})
+            return False
+
         Documento = etree.tostring(etree.fromstring(xml)).decode()
         Documento = etree.fromstring(re.sub(' xmlns="[^"]+"', '', Documento, count=1))
 
@@ -317,47 +326,43 @@ class ElectronicInvoiceCostaRicaHacienda(models.AbstractModel):
         except:
             _logger.info('unknown error %s' % sys.exc_info()[0])
 
+        # primero se firman los que esperan la firma, después se envían los que ya la tienen
+        tools = self.env['eicr.tools']
+
         if invoice != None:
+            # solo las de clientes: la aceptación de una factura de proveedor la pide el usuario
+            tools._firmar_pendientes(invoice, [('type', 'in', ('out_invoice', 'out_refund')),
+                                               ('state', 'in', ('open', 'paid'))], max_documentos)
             facturas = invoice.search([('state', 'in', ('open', 'paid')),
-                                       ('state_tributacion', 'in', ('pendiente',))],
+                                       ('state_tributacion', 'in', ('pendiente',)),
+                                       ('xml_comprobante', '!=', False)],
                                       limit=max_documentos).sorted(key=lambda i: i.number)
             _logger.info('Validando %s FacturaElectronica' % len(facturas))
             for indice, factura in enumerate(facturas):
                 _logger.info('Validando FacturaElectronica %s / %s ' % (indice + 1, len(facturas)))
-                if not factura.xml_comprobante:
-                    pass
                 self._enviar_documento(factura)
                 self.env.cr.commit()
 
         if order != None:
-            tiquetes = order.search([('state_tributacion', 'in', ('pendiente',))],
+            tools._firmar_pendientes(order, [], max_documentos)
+            tiquetes = order.search([('state_tributacion', 'in', ('pendiente',)), ('xml_comprobante', '!=', False)],
                                     limit=max_documentos).sorted(key=lambda o: o.name)
             _logger.info('Validando %s TiqueteElectronico' % len(tiquetes))
             for indice, tiquete in enumerate(tiquetes):
                 _logger.info('Validando TiqueteElectronico %s / %s ' % (indice + 1, len(tiquetes)))
-                if not tiquete.xml_comprobante:
-                    tiquete.state_tributacion = 'na'
-                    pass
                 self._enviar_documento(tiquete)
                 self.env.cr.commit()
 
         if expense != None:
-            gastos = expense.search([('state_tributacion', 'in', ('pendiente',))],
-                                    limit=max_documentos).sorted(key=lambda e: e.reference)
+            # sin el XML del proveedor no hay nada que aceptar
+            expense.search([('state_tributacion', '=', 'pendiente'),
+                            ('xml_supplier_approval', '=', False)]).write({'state_tributacion': 'na'})
+            tools._firmar_pendientes(expense, [], max_documentos)
+            gastos = expense.search([('state_tributacion', 'in', ('pendiente',)), ('xml_comprobante', '!=', False)],
+                                    limit=max_documentos)
             _logger.info('Validando %s Gastos' % len(gastos))
             for indice, gasto in enumerate(gastos):
                 _logger.info('Validando Gasto %s/%s %s' % (indice + 1, len(gastos), gasto))
-                if not gasto.xml_supplier_approval:
-                    gasto.state_tributacion = 'na'
-                    pass
-                elif not gasto.xml_comprobante:
-                    xml = self.env['eicr.tools'].get_xml(gasto)
-                    if xml:
-                        gasto.xml_comprobante = xml
-                        gasto.fname_xml_comprobante = 'MensajeReceptor_' + gasto.number_electronic + '.xml'
-                    else:
-                        gasto.state_tributacion = 'na'
-                        pass
                 self._enviar_documento(gasto)
                 self.env.cr.commit()
 

@@ -1,4 +1,3 @@
-import base64
 import logging
 
 from odoo import api, fields, models, _
@@ -100,26 +99,15 @@ class PosOrderRemakeXMLWizard(models.TransientModel):
         if not self.keep_clave:
             order.number_electronic = None
 
-        # Clear existing XML to force regeneration
-        order.xml_comprobante = False
-        order.state_tributacion = False
-
         # Regenerate XML
-        xml_firmado = self.env['eicr.tools'].get_xml(order)
+        order.xml_comprobante = False
+        if not self.env['eicr.tools']._firmar_documento(order):
+            raise UserError(order.respuesta_tributacion)
 
-        if xml_firmado:
-            order.xml_comprobante = xml_firmado
-            documento = 'FacturaElectronica' if self.env['eicr.tools']._validar_receptor(order.partner_id) else 'TiqueteElectronico'
-            order.fname_xml_comprobante = documento + '_' + order.number_electronic + '.xml'
-            order.state_tributacion = 'pendiente'
+        if order.number_electronic != old_clave:
+            changes.append("Clave: %s → %s" % (old_clave, order.number_electronic))
 
-            new_clave = order.number_electronic
-            if not self.keep_clave:
-                changes.append("Clave: %s → %s" % (old_clave, new_clave))
-
-            return True, changes
-        else:
-            raise UserError(_("Error al regenerar el XML para orden %s.") % order.name)
+        return True, changes
 
     @api.multi
     def action_remake_xml_confirm(self):
@@ -140,7 +128,7 @@ class PosOrderRemakeXMLWizard(models.TransientModel):
             raise UserError(_("No hay órdenes procesables seleccionadas."))
 
         processed_count = 0
-        error_count = 0
+        errores = []
 
         for order in orders_to_process:
             try:
@@ -151,17 +139,19 @@ class PosOrderRemakeXMLWizard(models.TransientModel):
                         _logger.info("XML regenerado para orden %s: %s" % (order.name, ', '.join(changes)))
                     else:
                         _logger.info("XML regenerado para orden %s" % order.name)
+                # si hay que confirmar otra vez, esta ya no se toca
+                self.order_line_ids.filtered(lambda l: l.order_id == order).write({'can_process': False})
                 self.env.cr.commit()
             except Exception as e:
-                error_count += 1
                 self.env.cr.rollback()
+                self.env.clear()
                 _logger.error("Error regenerando XML para orden %s: %s" % (order.name, str(e)))
+                errores.append("%s: %s" % (order.name, getattr(e, 'name', None) or str(e)))
 
-        if len(orders_to_process) > 1:
-            message = "Se procesaron %d órdenes correctamente." % processed_count
-            if error_count > 0:
-                message += " %d órdenes tuvieron errores." % error_count
-            _logger.info(message)
+        if errores:
+            # las órdenes que sí se procesaron ya están guardadas
+            raise UserError(_("Se regeneraron %d de %d órdenes. Las demás siguen como estaban, y al confirmar otra vez se intentan solo esas:\n%s") % (
+                processed_count, len(orders_to_process), "\n".join(errores[:20])))
 
         return {'type': 'ir.actions.act_window_close'}
 

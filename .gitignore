@@ -18,5 +18,6 @@ status
 /.idea/
 
 *.pyc
-cr_electronic_invoice/bin/factura.xml
-cr_electronic_invoice/bin/firma.p12
+# llaves de clientes y comprobantes que las versiones anteriores dejaban en bin/
+*.p12
+cr_electronic_invoice/bin/*.xml

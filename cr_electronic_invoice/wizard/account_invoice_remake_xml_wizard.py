@@ -106,6 +106,69 @@ class EICRRemakeXMLWizard(models.TransientModel):
                 )
             self.invoice_line_ids = lines
 
+    def _regenerar_xml(self, invoice):
+        # Store old values for logging
+        old_clave = invoice.number_electronic
+        old_date = invoice.fecha
+        old_consecutivo = invoice.number
+
+        _logger.info("Regenerando XML para la factura %s" % invoice.id)
+        _logger.info(
+            "Valores antiguos - Clave: %s, Fecha: %s, Consecutivo: %s"
+            % (old_clave, old_date, old_consecutivo)
+        )
+
+        # List to collect changes for the message
+        changes = []
+
+        # Handle date change
+        if not self.keep_date:
+            if self.new_date:
+                invoice.fecha = self.new_date
+                changes.append("Fecha de Emisión: %s → %s" % (old_date, self.new_date))
+            else:
+                invoice.fecha = None
+                changes.append("Fecha de Emisión: %s → (se regenerará)" % old_date)
+
+        # Handle clave regeneration
+        if not self.keep_clave:
+            sequence_id = self.env["eicr.tools"].get_sequence(invoice)
+            if not sequence_id:
+                raise UserError(
+                    _(
+                        "No se ha configurado una secuencia para la factura electrónica. Por favor, configure una secuencia en la configuración de la empresa."
+                    )
+                )
+            new_consecutivo = sequence_id.next_by_id()
+            invoice.number = new_consecutivo
+            _logger.info("Consecutivo %s -> %s" % (old_consecutivo, new_consecutivo))
+
+        invoice.xml_comprobante = False
+        if invoice.type in ("out_invoice", "out_refund"):
+            invoice._action_out_invoice_open(invoice)
+        elif invoice.type in ("in_invoice", "in_refund"):
+            invoice._action_in_invoice_open(invoice)
+            if invoice.xml_supplier_approval and not invoice.xml_comprobante:
+                raise UserError("El XML del proveedor no trae los datos para aceptarlo.")
+
+        new_consecutivo = invoice.number
+        new_clave = invoice.number_electronic
+
+        if not self.keep_clave:
+            changes.append("Consecutivo: %s → %s" % (old_consecutivo, new_consecutivo))
+            changes.append("Clave: %s → %s" % (old_clave, new_clave))
+
+        # Post message to chatter with all changes
+        if changes:
+            mensaje = "<p><strong>XML Regenerado</strong></p><ul>"
+            for change in changes:
+                mensaje += "<li>%s</li>" % change
+            mensaje += "</ul>"
+
+            invoice.message_post(
+                body=mensaje, subtype="mail.mt_note", message_type="comment"
+            )
+
     @api.multi
     def action_remake_xml_confirm(self):
         _logger.info(self)
@@ -130,73 +193,16 @@ class EICRRemakeXMLWizard(models.TransientModel):
 
         for invoice in invoices_to_process:
             try:
-                # Store old values for logging
-                old_clave = invoice.number_electronic
-                old_date = invoice.fecha
-                old_consecutivo = invoice.number
-
-                _logger.info("Regenerando XML para la factura %s" % invoice.id)
-                _logger.info(
-                    "Valores antiguos - Clave: %s, Fecha: %s, Consecutivo: %s"
-                    % (old_clave, old_date, old_consecutivo)
-                )
-
-                # List to collect changes for the message
-                changes = []
-
-                # Handle date change
-                if not self.keep_date:
-                    if self.new_date:
-                        invoice.fecha = self.new_date
-                        changes.append("Fecha de Emisión: %s → %s" % (old_date, self.new_date))
-                    else:
-                        invoice.fecha = None
-                        changes.append("Fecha de Emisión: %s → (se regenerará)" % old_date)
-
-                # Handle clave regeneration
-                if not self.keep_clave:
-                    sequence_id = self.env["eicr.tools"].get_sequence(invoice)
-                    if not sequence_id:
-                        raise UserError(
-                            _(
-                                "No se ha configurado una secuencia para la factura electrónica. Por favor, configure una secuencia en la configuración de la empresa."
-                            )
-                        )
-                    new_consecutivo = sequence_id.next_by_id()
-                    invoice.number = new_consecutivo
-                    _logger.info("Consecutivo %s -> %s" % (old_consecutivo, new_consecutivo))
-
-                invoice.xml_comprobante = False
-                if invoice.type in ("out_invoice", "out_refund"):
-                    invoice._action_out_invoice_open(invoice)
-                elif invoice.type in ("in_invoice", "in_refund"):
-                    invoice._action_in_invoice_open(invoice)
-
-                new_consecutivo = invoice.number
-                new_clave = invoice.number_electronic
-
-                if not self.keep_clave:
-                    changes.append("Consecutivo: %s → %s" % (old_consecutivo, new_consecutivo))
-                    changes.append("Clave: %s → %s" % (old_clave, new_clave))
-
-                # Post message to chatter with all changes
-                if changes:
-                    mensaje = "<p><strong>XML Regenerado</strong></p><ul>"
-                    for change in changes:
-                        mensaje += "<li>%s</li>" % change
-                    mensaje += "</ul>"
-
-                    invoice.message_post(
-                        body=mensaje, subtype="mail.mt_note", message_type="comment"
-                    )
-
+                # si algo falla, la factura queda como estaba
+                with self.env.cr.savepoint(), self.env.clear_upon_failure():
+                    self._regenerar_xml(invoice)
                 processed_count += 1
 
             except Exception as e:
                 _logger.error("Error al regenerar XML para factura %s: %s" % (invoice.id, str(e)))
                 error_count += 1
                 invoice.message_post(
-                    body="<p><strong>Error al Regenerar XML</strong></p><p>%s</p>" % str(e),
+                    body="<p><strong>Error al Regenerar XML</strong></p><p>%s</p>" % (getattr(e, "name", None) or str(e)),
                     subtype="mail.mt_note",
                     message_type="comment",
                 )
