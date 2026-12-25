@@ -47,7 +47,11 @@ def crear_llave(formato, desde=-30, hasta=365, pin=PIN):
         openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", "llave.pem", "-out", "solicitud.pem", "-subj", "/CN=PRUEBA")
         openssl("ca", "-batch", "-notext", "-config", "ca.conf", "-selfsign", "-keyfile", "llave.pem", "-in", "solicitud.pem",
                 "-startdate", fecha(desde), "-enddate", fecha(hasta), "-out", "cert.pem")
-        openssl("pkcs12", "-export", "-inkey", "llave.pem", "-in", "cert.pem", "-passout", "pass:" + pin, "-out", "llave.p12", *CIFRADO[formato])
+        exportar = ["pkcs12", "-export", "-inkey", "llave.pem", "-in", "cert.pem", "-passout", "pass:" + pin, "-out", "llave.p12"] + CIFRADO[formato]
+        try:
+            openssl(*exportar)
+        except subprocess.CalledProcessError:  # OpenSSL 3 solo hace las anteriores con -legacy; OpenSSL 1.1 no conoce esa opción
+            openssl(*(exportar + ["-legacy"]))
         openssl("x509", "-in", "cert.pem", "-outform", "DER", "-out", "cert.der")
         leidos = []
         for nombre in ("llave.p12", "cert.der"):

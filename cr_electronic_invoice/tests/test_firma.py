@@ -138,9 +138,23 @@ class TestFirma(TransactionCase):
 
         return patch.object(subprocess, "run", run)
 
-    def test_sin_openssl_la_llave_anterior_sigue_firmando(self):
-        with self.sin_programa("openssl"):
-            self.assertEqual(firma(self.firmar(self.anterior))[0], self.cert_anterior)
+    def test_si_openssl_falla_no_se_firma(self):
+        """No se le pasa la llave original al firmador: recibiría el PIN como argumento, a la vista en la lista de procesos."""
+        no_esta, no_responde, original = FileNotFoundError("openssl"), subprocess.TimeoutExpired("openssl", 60), subprocess.run
+        for paso, error in (("-in", no_esta), ("-in", no_responde), ("-export", no_responde), ("-export", None)):
+            ordenes = []
+
+            def run(orden, **opciones):
+                ordenes.append(orden)
+                if paso not in orden:
+                    return original(orden, **opciones)
+                if error:
+                    raise error
+                return subprocess.CompletedProcess(orden, 1, b"", b"No space left on device")
+
+            with patch.object(subprocess, "run", run):
+                self.assertIn("openssl", self.causa(self.anterior))
+            self.assertEqual({orden[0] for orden in ordenes}, {"openssl"})
 
     def test_sin_java(self):
         with self.sin_programa("java"):

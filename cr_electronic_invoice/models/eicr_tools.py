@@ -4056,15 +4056,11 @@ class ElectronicInvoiceCostaRicaTools(models.AbstractModel):
                     raise UserError("El PIN no abre la llave criptográfica.")
             else:
                 raise UserError("La llave criptográfica no es un archivo .p12 válido.")
-            proceso = openssl("-export", "-in", abierta, "-passin", "env:EICR_CLAVE", "-out", convertida,
-                              "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1")
-        except (OSError, subprocess.TimeoutExpired) as e:
-            # sin openssl queda lo de antes: el firmador abre las llaves anteriores
-            _logger.warning("No se pudo usar openssl, se firma con la llave original: %s", e)
-            return original, pin
-        if proceso.returncode:
-            _logger.warning("openssl no pudo convertir la llave, se firma con la original: %s", proceso.stderr)
-            return original, pin
+            openssl("-export", "-in", abierta, "-passin", "env:EICR_CLAVE", "-out", convertida,
+                    "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1").check_returncode()
+        except (OSError, subprocess.SubprocessError) as e:
+            _logger.error("openssl no pudo preparar la llave: %s %s", e, getattr(e, "stderr", ""))
+            raise UserError("No se pudo preparar la llave criptográfica con openssl. Avise a quien administra el servidor.")
         return convertida, clave
 
     def _tiene_firma(self, xml):
